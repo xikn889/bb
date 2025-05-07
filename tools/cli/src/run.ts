@@ -1,4 +1,5 @@
-import { Path } from '@affine-tools/utils/path';
+import path from 'node:path';
+
 import { execAsync } from '@affine-tools/utils/process';
 import type { Package, PackageName } from '@affine-tools/utils/workspace';
 
@@ -10,8 +11,6 @@ interface RunScriptOptions {
   ignoreIfNotFound?: boolean;
 }
 
-const currentDir = Path.dir(import.meta.url);
-
 const ignoreLoaderScripts = [
   'vitest',
   'vite',
@@ -20,6 +19,7 @@ const ignoreLoaderScripts = [
   'cap',
   'tsc',
   'typedoc',
+  'playwright',
   /^r$/,
   /electron(?!-)/,
 ];
@@ -162,25 +162,17 @@ export class RunCommand extends PackageCommand {
 
     const bin = args[0] === 'yarn' ? args[1] : args[0];
 
-    const loader = currentDir.join('../register.js').toFileUrl().toString();
-
     // very simple test for auto ts/mjs scripts
     const isLoaderRequired =
-      !ignoreLoaderScripts.some(ignore => new RegExp(ignore).test(bin)) ||
-      process.env.NODE_OPTIONS?.includes('ts-node/esm') ||
-      process.env.NODE_OPTIONS?.includes(loader);
+      !ignoreLoaderScripts.some(ignore => new RegExp(ignore).test(bin)) &&
+      !process.env.NODE_OPTIONS?.includes('@oxc-node/core/register');
 
     let NODE_OPTIONS = process.env.NODE_OPTIONS
       ? [process.env.NODE_OPTIONS]
       : [];
 
     if (isLoaderRequired) {
-      NODE_OPTIONS.push(`--import=${loader}`);
-    }
-
-    if (args[0] !== 'yarn') {
-      // add 'yarn' to the command so we can bypass bin execution to it
-      args.unshift('yarn');
+      NODE_OPTIONS.push(`--import=@oxc-node/core/register`);
     }
 
     await execAsync(pkg.name, args, {
@@ -188,6 +180,11 @@ export class RunCommand extends PackageCommand {
       env: {
         ...envs,
         NODE_OPTIONS: NODE_OPTIONS.join(' '),
+        PATH: `${path.join(pkg.nodeModulesPath.value, '.bin')}${path.delimiter}${path.join(
+          this.workspace.path.value,
+          'node_modules',
+          '.bin'
+        )}${path.delimiter}${process.env.PATH}`,
       },
     });
   }
