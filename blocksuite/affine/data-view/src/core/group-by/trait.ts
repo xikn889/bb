@@ -2,7 +2,12 @@ import {
   insertPositionToIndex,
   type InsertToPosition,
 } from '@blocksuite/affine-shared/utils';
-import { computed, type ReadonlySignal } from '@preact/signals-core';
+import {
+  computed,
+  effect,
+  type ReadonlySignal,
+  signal,
+} from '@preact/signals-core';
 
 import type { GroupBy, GroupProperty } from '../common/types.js';
 import type { TypeInstance } from '../logical/type.js';
@@ -11,10 +16,14 @@ import { computedLock } from '../utils/lock.js';
 import type { Property } from '../view-manager/property.js';
 import type { Row } from '../view-manager/row.js';
 import type { SingleView } from '../view-manager/single-view.js';
+import { compareDateKeys } from './compare-date-keys.js';
 import { defaultGroupBy } from './default.js';
-import { getGroupByService } from './matcher.js';
+import { findGroupByConfigByName, getGroupByService } from './matcher.js';
 import type { GroupByConfig } from './types.js';
 
+/**
+ * Metadata about a grouping: configuration, associated property, and type instance.
+ */
 export type GroupInfo<
   RawValue = unknown,
   JsonValue = unknown,
@@ -25,6 +34,9 @@ export type GroupInfo<
   tType: TypeInstance;
 };
 
+/**
+ * Represents a single group with its key, value, rows, and configuration context.
+ */
 export class Group<
   RawValue = unknown,
   JsonValue = unknown,
@@ -43,137 +55,77 @@ export class Group<
     return this.groupInfo.property;
   }
 
+  /** Computed display name for the group based on its value and type */
   name$ = computed(() => {
     const type = this.property.dataType$.value;
-    if (!type) {
-      return '';
-    }
-    return this.groupInfo.config.groupName(type, this.value);
+    return type ? this.groupInfo.config.groupName(type, this.value) : '';
   });
 
+  /** Shortcut to the group configuration */
   private get config() {
     return this.groupInfo.config;
   }
 
+  /** Underlying type instance for the grouped values */
   get tType() {
     return this.groupInfo.tType;
   }
 
+  /** The view context associated with this grouping */
   get view() {
     return this.config.view;
   }
+
+  hide$ = computed(() => {
+    const groupHide =
+      this.manager.groupPropertiesMap$.value[this.key]?.hide ?? false;
+    const emptyHidden = this.manager.hideEmpty$.value && this.rows.length === 0;
+    return groupHide || emptyHidden;
+  });
+
+  hideSet(hide: boolean) {
+    this.manager.setGroupHide(this.key, hide);
+  }
 }
 
+function hasGroupProperties(
+  data: unknown
+): data is { groupProperties?: GroupProperty[] } {
+  return typeof data === 'object' && data !== null && 'groupProperties' in data;
+}
+
+/**
+ * Trait that manages grouping behavior within a SingleView context.
+ * Supports dynamic grouping, sorting, and row assignment.
+ */
 export class GroupTrait {
-  groupInfo$ = computed<GroupInfo | undefined>(() => {
-    const groupBy = this.groupBy$.value;
-    if (!groupBy) {
-      return;
-    }
-    const property = this.view.propertyGetOrCreate(groupBy.columnId);
-    if (!property) {
-      return;
-    }
-    const tType = property.dataType$.value;
-    if (!tType) {
-      return;
-    }
-    const groupByService = getGroupByService(this.view.manager.dataSource);
-    const result = groupByService?.matcher.match(tType);
-    if (!result) {
-      return;
-    }
-    return {
-      config: result,
-      property,
-      tType: tType,
-    };
+  /** Whether to hide groups with zero rows */
+  hideEmpty$ = signal<boolean>(true);
+  /** Sort order: true for ascending, false for descending */
+  sortAsc$ = signal<boolean>(true);
+
+  groupProperties$ = computed(() => {
+    const data = this.view.data$.value;
+    return hasGroupProperties(data) ? (data.groupProperties ?? []) : [];
   });
 
-  staticInfo$ = computed(() => {
-    const groupInfo = this.groupInfo$.value;
-    if (!groupInfo) {
-      return;
-    }
-    const staticMap = Object.fromEntries(
-      groupInfo.config
-        .defaultKeys(groupInfo.tType)
-        .map(({ key, value }) => [key, new Group(key, value, groupInfo, this)])
-    );
-    return {
-      staticMap,
-      groupInfo,
-    };
-  });
-
-  groupDataMap$ = computed(() => {
-    const staticInfo = this.staticInfo$.value;
-    if (!staticInfo) {
-      return;
-    }
-    const { staticMap, groupInfo } = staticInfo;
-    const groupMap: Record<string, Group> = {};
-    Object.entries(staticMap).forEach(([key, group]) => {
-      groupMap[key] = new Group(key, group.value, groupInfo, this);
+  groupPropertiesMap$ = computed(() => {
+    const map: Record<string, GroupProperty> = {};
+    this.groupProperties$.value.forEach(g => {
+      map[g.key] = g;
     });
-    this.view.rows$.value.forEach(row => {
-      const value = this.view.cellGetOrCreate(row.rowId, groupInfo.property.id)
-        .jsonValue$.value;
-      const keys = groupInfo.config.valuesGroup(value, groupInfo.tType);
-      keys.forEach(({ key, value }) => {
-        if (!groupMap[key]) {
-          groupMap[key] = new Group(key, value, groupInfo, this);
-        }
-        groupMap[key].rows.push(row);
-      });
-    });
-    return groupMap;
+    return map;
   });
 
-  groupsDataList$ = computedLock(
-    computed(() => {
-      const groupMap = this.groupDataMap$.value;
-      if (!groupMap) {
-        return;
-      }
-      const sortedGroup = this.ops.sortGroup(Object.keys(groupMap));
-      sortedGroup.forEach(key => {
-        if (!groupMap[key]) return;
-        groupMap[key].rows = this.ops.sortRow(key, groupMap[key].rows);
-      });
-      return sortedGroup
-        .map(key => groupMap[key])
-        .filter((v): v is Group => v != null);
-    }),
-    this.view.isLocked$
-  );
-
-  updateData = (data: NonNullable<unknown>) => {
-    const property = this.property$.value;
-    if (!property) {
-      return;
-    }
-    this.view.propertyGetOrCreate(property.id).dataUpdate(() => data);
-  };
-
-  get addGroup() {
-    return this.property$.value?.meta$.value?.config.addGroup;
-  }
-
-  property$ = computed(() => {
-    const groupInfo = this.groupInfo$.value;
-    if (!groupInfo) {
-      return;
-    }
-    return groupInfo.property;
-  });
-
+  /**
+   * Synchronize sortAsc$ with the GroupBy sort descriptor
+   */
   constructor(
     private readonly groupBy$: ReadonlySignal<GroupBy | undefined>,
-    public view: SingleView,
+    public readonly view: SingleView,
     private readonly ops: {
-      groupBySet: (groupBy: GroupBy | undefined) => void;
-      sortGroup: (keys: string[]) => string[];
+      groupBySet: (g: GroupBy | undefined) => void;
+      sortGroup: (keys: string[], asc?: boolean) => string[];
       sortRow: (groupKey: string, rows: Row[]) => Row[];
       changeGroupSort: (keys: string[]) => void;
       changeRowSort: (
@@ -181,69 +133,283 @@ export class GroupTrait {
         groupKey: string,
         keys: string[]
       ) => void;
+      changeGroupHide?: (key: string, hide: boolean) => void;
     }
-  ) {}
+  ) {
+    // Keep internal sortAsc flag in sync when GroupBy sort.desc changes
+    effect(() => {
+      const desc = this.groupBy$.value?.sort?.desc;
+      if (desc != null && this.sortAsc$.value === desc) {
+        this.sortAsc$.value = !desc;
+      }
+    });
 
-  addToGroup(rowId: string, key: string) {
-    this.view.lockRows(false);
-    const groupMap = this.groupDataMap$.value;
-    const groupInfo = this.groupInfo$.value;
-    if (!groupMap || !groupInfo) {
-      return;
-    }
-    const addTo = groupInfo.config.addToGroup;
-    if (addTo === false) {
-      return;
-    }
-    const v = groupMap[key]?.value;
-    if (v != null) {
-      const newValue = addTo(
-        v,
-        this.view.cellGetOrCreate(rowId, groupInfo.property.id).jsonValue$.value
-      );
-      this.view
-        .cellGetOrCreate(rowId, groupInfo.property.id)
-        .valueSet(newValue);
-    }
+    // Sync hideEmpty state with GroupBy data
+    effect(() => {
+      const hide = this.groupBy$.value?.hideEmpty;
+      if (hide != null && this.hideEmpty$.value !== hide) {
+        this.hideEmpty$.value = hide;
+      }
+    });
   }
 
-  changeCardSort(groupKey: string, cardIds: string[]) {
-    const groups = this.groupsDataList$.value;
-    if (!groups) {
-      return;
-    }
-    this.ops.changeRowSort(
-      groups.map(v => v.key),
-      groupKey,
-      cardIds
+  /**
+   * Compute current grouping metadata: configuration, property, and type.
+   */
+  groupInfo$ = computed<GroupInfo | undefined>(() => {
+    const gb = this.groupBy$.value;
+    if (!gb) return;
+
+    const prop = this.view.propertyGetOrCreate(gb.columnId);
+    if (!prop) return;
+
+    const tType = prop.dataType$.value;
+    if (!tType) return;
+
+    const svc = getGroupByService(this.view.manager.dataSource);
+    const config =
+      gb.name != null
+        ? (findGroupByConfigByName(this.view.manager.dataSource, gb.name) ??
+          svc?.matcher.match(tType))
+        : svc?.matcher.match(tType);
+
+    if (!config) return;
+    return { config, property: prop, tType };
+  });
+
+  /**
+   * Build static group map from default keys defined in the configuration.
+   */
+  staticInfo$ = computed(() => {
+    const info = this.groupInfo$.value;
+    if (!info) return;
+    const staticMap = Object.fromEntries(
+      info.config
+        .defaultKeys(info.tType)
+        .map(({ key, value }) => [key, new Group(key, value, info, this)])
     );
+    return { staticMap, groupInfo: info };
+  });
+
+  /**
+   * Build dynamic map of groups for current rows, merging static defaults with actual data.
+   */
+  groupDataMap$ = computed(() => {
+    const si = this.staticInfo$.value;
+    if (!si) return;
+    const { staticMap, groupInfo } = si;
+    // Clone static defaults to start
+    const map: Record<string, Group> = { ...staticMap };
+    // Assign rows to their respective groups
+    this.view.rows$.value.forEach(row => {
+      const cell = this.view.cellGetOrCreate(row.rowId, groupInfo.property.id);
+      const value = cell.jsonValue$.value;
+      const buckets = groupInfo.config.valuesGroup(value, groupInfo.tType);
+      buckets.forEach(({ key, value: v }) => {
+        if (!map[key]) {
+          map[key] = new Group(key, v, groupInfo, this);
+        }
+        map[key].rows.push(row);
+      });
+    });
+    return map;
+  });
+
+  /**
+   * Computed list of groups in sorted order, with optional hiding of empty groups.
+   * Uses date-specific ordering when grouping by date.
+   */
+  groupsDataList$ = computedLock(
+    computed(() => {
+      const map = this.groupDataMap$.value;
+      const info = this.groupInfo$.value;
+      if (!map || !info) return;
+
+      let orderedKeys: string[];
+      // Use special date key sorting when applicable
+      if (info.config.matchType.name === 'Date') {
+        orderedKeys = Object.keys(map).sort(
+          compareDateKeys(info.config.name, this.sortAsc$.value)
+        );
+      } else {
+        orderedKeys = this.ops.sortGroup(Object.keys(map), this.sortAsc$.value);
+      }
+
+      // Filter out empty groups if requested
+      return orderedKeys
+        .map(key => map[key])
+        .filter(
+          g =>
+            g != null &&
+            !this.isGroupHidden(g.key) &&
+            (!this.hideEmpty$.value || g.rows.length > 0)
+        );
+    }),
+    this.view.isLocked$
+  );
+
+  /**
+   * Computed list of groups including hidden ones, used by settings UI.
+   */
+  groupsDataListAll$ = computedLock(
+    computed(() => {
+      const map = this.groupDataMap$.value;
+      const info = this.groupInfo$.value;
+      if (!map || !info) return;
+
+      let orderedKeys: string[];
+      if (info.config.matchType.name === 'Date') {
+        orderedKeys = Object.keys(map).sort(
+          compareDateKeys(info.config.name, this.sortAsc$.value)
+        );
+      } else {
+        orderedKeys = this.ops.sortGroup(Object.keys(map), this.sortAsc$.value);
+      }
+
+      const visible: Array<Group | undefined> = [];
+      const hidden: Array<Group | undefined> = [];
+      orderedKeys
+        .map(key => map[key])
+        .filter(g => g != null)
+        .forEach(g => {
+          if (g) {
+            if (g.hide$.value) {
+              hidden.push(g);
+            } else {
+              visible.push(g);
+            }
+          }
+        });
+      return [...visible, ...hidden];
+    }),
+    this.view.isLocked$
+  );
+
+  /** Whether all groups are currently hidden */
+  allHidden$ = computed(() => {
+    const map = this.groupDataMap$.value;
+    if (!map) return false;
+    return Object.keys(map).every(key => this.isGroupHidden(key));
+  });
+
+  /**
+   * Toggle hiding of empty groups.
+   */
+
+  setHideEmpty(value: boolean) {
+    this.hideEmpty$.value = value;
+    const gb = this.groupBy$.value;
+    if (gb) {
+      this.ops.groupBySet({ ...gb, hideEmpty: value });
+    }
   }
 
+  isGroupHidden(key: string): boolean {
+    return this.groupPropertiesMap$.value[key]?.hide ?? false;
+  }
+
+  setGroupHide(key: string, hide: boolean) {
+    this.ops.changeGroupHide?.(key, hide);
+  }
+
+  /**
+   * Set sort order for date groupings and update GroupBy sort descriptor.
+   */
+  setDateSortOrder(asc: boolean) {
+    this.sortAsc$.value = asc;
+    const gb = this.groupBy$.value;
+    if (gb) {
+      this.ops.groupBySet({
+        ...gb,
+        sort: { desc: !asc },
+        hideEmpty: gb.hideEmpty,
+      });
+    }
+  }
+
+  /** Shorthand for current grouping property */
+  property$ = computed(() => this.groupInfo$.value?.property);
+
+  /** Accessor for addGroup function in group configuration */
+  get addGroup() {
+    return this.property$.value?.meta$.value?.config.addGroup;
+  }
+
+  /**
+   * Update the underlying data for the grouping property in all rows.
+   */
+  updateData = (data: NonNullable<unknown>) => {
+    const prop = this.property$.value;
+    if (!prop) return;
+    this.view.propertyGetOrCreate(prop.id).dataUpdate(() => data);
+  };
+
+  /**
+   * Add a single row to a specific group, updating its underlying value.
+   */
+  addToGroup(rowId: string, key: string) {
+    const map = this.groupDataMap$.value;
+    const info = this.groupInfo$.value;
+    if (!map || !info) return;
+
+    const addFn = info.config.addToGroup;
+    if (addFn === false) return;
+
+    const current = map[key]?.value;
+    if (current != null) {
+      const newVal = addFn(
+        current,
+        this.view.cellGetOrCreate(rowId, info.property.id).jsonValue$.value
+      );
+      this.view.cellGetOrCreate(rowId, info.property.id).valueSet(newVal);
+    }
+  }
+
+  /**
+   * Change grouping mode by name, preserving sort order.
+   */
+  changeGroupMode(modeName: string) {
+    const propId = this.property$.value?.id;
+    if (!propId) return;
+    this.ops.groupBySet({
+      type: 'groupBy',
+      columnId: propId,
+      name: modeName,
+      sort: { desc: !this.sortAsc$.value },
+      hideEmpty: this.hideEmpty$.value,
+    });
+  }
+
+  /**
+   * Change the grouping column, initializing default grouping.
+   */
   changeGroup(columnId: string | undefined) {
     if (columnId == null) {
       this.ops.groupBySet(undefined);
       return;
     }
     const column = this.view.propertyGetOrCreate(columnId);
-    const propertyMeta = this.view.manager.dataSource.propertyMetaGet(
+    const meta = this.view.manager.dataSource.propertyMetaGet(
       column.type$.value
     );
-    if (propertyMeta) {
-      this.ops.groupBySet(
-        defaultGroupBy(
-          this.view.manager.dataSource,
-          propertyMeta,
-          column.id,
-          column.data$.value
-        )
+    if (meta) {
+      const gb = defaultGroupBy(
+        this.view.manager.dataSource,
+        meta,
+        column.id,
+        column.data$.value
       );
+      if (gb) {
+        gb.sort = { desc: !this.sortAsc$.value };
+        gb.hideEmpty = this.hideEmpty$.value;
+      }
+      this.ops.groupBySet(gb);
     }
   }
 
-  changeGroupSort(keys: string[]) {
-    this.ops.changeGroupSort(keys);
-  }
-
+  /**
+   * Default grouping property settings for manual group manipulation.
+   */
   defaultGroupProperty(key: string): GroupProperty {
     return {
       key,
@@ -252,97 +418,131 @@ export class GroupTrait {
     };
   }
 
+  /**
+   * Sort cards within a group by invoking row-sort operation.
+   */
+  changeCardSort(groupKey: string, cardIds: string[]) {
+    const groups = this.groupsDataList$.value;
+    if (!groups) return;
+    this.ops.changeRowSort(
+      groups.filter((g): g is Group => g !== undefined).map(g => g.key),
+      groupKey,
+      cardIds
+    );
+  }
+
+  /**
+   * Reorder groups globally.
+   */
+  changeGroupSort(keys: string[]) {
+    this.ops.changeGroupSort(keys);
+  }
+
+  /**
+   * Move a single card from one group to another at a specified position.
+   */
   moveCardTo(
     rowId: string,
     fromGroupKey: string | undefined,
     toGroupKey: string,
     position: InsertToPosition
   ) {
-    this.view.lockRows(false);
-    const groupMap = this.groupDataMap$.value;
-    if (!groupMap) {
-      return;
-    }
+    const map = this.groupDataMap$.value;
+    const info = this.groupInfo$.value;
+    if (!map || !info) return;
+
+    // Handle value transfer between groups
     if (fromGroupKey !== toGroupKey) {
-      const propertyId = this.property$.value?.id;
-      if (!propertyId) {
-        return;
-      }
-      const remove =
-        this.groupInfo$.value?.config.removeFromGroup ?? (() => null);
-      const group = fromGroupKey != null ? groupMap[fromGroupKey] : undefined;
+      const propId = this.property$.value?.id;
+      if (!propId) return;
+
+      const removeFn = info.config.removeFromGroup ?? (() => null);
+      const sourceGroup = fromGroupKey ? map[fromGroupKey] : undefined;
+
       let newValue: unknown = null;
-      if (group) {
-        newValue = remove(
-          group.value,
-          this.view.cellGetOrCreate(rowId, propertyId).jsonValue$.value
+      if (sourceGroup) {
+        newValue = removeFn(
+          sourceGroup.value,
+          this.view.cellGetOrCreate(rowId, propId).jsonValue$.value
         );
       }
-      const addTo = this.groupInfo$.value?.config.addToGroup;
-      if (addTo === false || addTo == null) {
-        return;
-      }
-      newValue = addTo(groupMap[toGroupKey]?.value ?? null, newValue);
-      this.view.cellGetOrCreate(rowId, propertyId).jsonValueSet(newValue);
+
+      const addFn = info.config.addToGroup;
+      if (!addFn) return;
+
+      newValue = addFn(map[toGroupKey]?.value ?? null, newValue);
+      this.view.cellGetOrCreate(rowId, propId).jsonValueSet(newValue);
     }
+
+    // Reorder the row IDs within the target group
     const rows =
-      groupMap[toGroupKey]?.rows
-        .filter(row => row.rowId !== rowId)
-        .map(row => row.rowId) ?? [];
-    const index = insertPositionToIndex(position, rows, row => row);
-    rows.splice(index, 0, rowId);
-    this.changeCardSort(toGroupKey, rows);
+      map[toGroupKey]?.rows.filter(r => r.rowId !== rowId).map(r => r.rowId) ??
+      [];
+    const idx = insertPositionToIndex(position, rows, id => id);
+    rows.splice(idx, 0, rowId);
+
+    // Execute update of row order
+    const groupKeys = Object.keys(map);
+    this.ops.changeRowSort(groupKeys, toGroupKey, rows);
   }
 
+  /**
+   * Move an entire group to a new position in the group order.
+   */
   moveGroupTo(groupKey: string, position: InsertToPosition) {
-    this.view.lockRows(false);
     const groups = this.groupsDataList$.value;
-    if (!groups) {
-      return;
+    if (!groups) return;
+
+    const keys = groups
+      .filter((g): g is Group => g !== undefined)
+      .map(g => g.key);
+    const fromIndex = keys.findIndex(k => k === groupKey);
+    if (fromIndex >= 0) {
+      keys.splice(fromIndex, 1);
+      const idx = insertPositionToIndex(position, keys, k => k);
+      keys.splice(idx, 0, groupKey);
+      this.changeGroupSort(keys);
     }
-    const keys = groups.map(v => v.key);
-    keys.splice(
-      keys.findIndex(key => key === groupKey),
-      1
-    );
-    const index = insertPositionToIndex(position, keys, key => key);
-    keys.splice(index, 0, groupKey);
-    this.changeGroupSort(keys);
   }
 
+  /**
+   * Remove a row from a group, updating underlying group value.
+   */
   removeFromGroup(rowId: string, key: string) {
-    this.view.lockRows(false);
-    const groupMap = this.groupDataMap$.value;
-    if (!groupMap) {
-      return;
-    }
-    const propertyId = this.property$.value?.id;
-    if (!propertyId) {
-      return;
-    }
-    const remove =
-      this.groupInfo$.value?.config.removeFromGroup ?? (() => undefined);
-    const newValue = remove(
-      groupMap[key]?.value ?? null,
-      this.view.cellGetOrCreate(rowId, propertyId).jsonValue$.value
+    const map = this.groupDataMap$.value;
+    const info = this.groupInfo$.value;
+    if (!map || !info) return;
+
+    const propId = this.property$.value?.id;
+    if (!propId) return;
+
+    const removeFn = info.config.removeFromGroup ?? (() => undefined);
+    const newValue = removeFn(
+      map[key]?.value ?? null,
+      this.view.cellGetOrCreate(rowId, propId).jsonValue$.value
     );
-    this.view.cellGetOrCreate(rowId, propertyId).valueSet(newValue);
+    this.view.cellGetOrCreate(rowId, propId).valueSet(newValue);
   }
 
+  /**
+   * Bulk-update the grouping value for multiple rows.
+   */
   updateValue(rows: string[], value: unknown) {
-    this.view.lockRows(false);
-    const propertyId = this.property$.value?.id;
-    if (!propertyId) {
-      return;
-    }
+    const propId = this.property$.value?.id;
+    if (!propId) return;
+
     rows.forEach(rowId => {
-      this.view.cellGetOrCreate(rowId, propertyId).jsonValueSet(value);
+      this.view.cellGetOrCreate(rowId, propId).jsonValueSet(value);
     });
   }
 }
 
+/** Trait key used to register and consume GroupTrait in the trait system */
 export const groupTraitKey = createTraitKey<GroupTrait>('group');
 
+/**
+ * Sort an array by a manual ordering of IDs, preserving unspecified items at the end.
+ */
 export const sortByManually = <T>(
   arr: T[],
   getId: (v: T) => string,

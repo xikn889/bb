@@ -163,6 +163,27 @@ export class TableSingleView extends SingleViewBase<TableViewData> {
           };
         });
       },
+      changeGroupHide: (key, hide) => {
+        this.dataUpdate(() => {
+          const list = [...this.groupProperties];
+          const idx = list.findIndex(g => g.key === key);
+          if (idx >= 0) {
+            list[idx] = { ...list[idx], hide };
+          } else {
+            const order =
+              this.groupTrait.groupsDataListAll$.value?.map(g => g.key) ?? [];
+            let insertPos = 0;
+            for (const k of order) {
+              if (k === key) break;
+              if (list.findIndex(g => g.key === k) !== -1) {
+                insertPos++;
+              }
+            }
+            list.splice(insertPos, 0, { key, hide, manuallyCardSort: [] });
+          }
+          return { groupProperties: list };
+        });
+      },
     })
   );
 
