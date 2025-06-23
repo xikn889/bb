@@ -187,7 +187,7 @@ jobs:
           name: affine-${{ matrix.spec.platform }}-${{ matrix.spec.arch }}-builds
           path: builds
 
-  package-distribution-windows:
+  mack-distribution-windows:
     environment: ${{ inputs.build-type }}
     strategy:
       fail-fast: false
