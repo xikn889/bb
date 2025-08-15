@@ -24,6 +24,8 @@ import {
   DownloadIcon,
   DuplicateIcon,
   EditIcon,
+  ExpandFullIcon,
+  OpenInNewIcon,
   ReplaceIcon,
   ResetIcon,
 } from '@blocksuite/icons/lit';
@@ -149,6 +151,30 @@ export const attachmentViewDropdownMenu = {
   },
 } as const satisfies ToolbarActionGroup<ToolbarAction>;
 
+const openAction = {
+  id: 'b.open',
+  tooltip: 'Open',
+  icon: ExpandFullIcon(),
+  run(ctx) {
+    const block = ctx.getCurrentBlockByType(AttachmentBlockComponent);
+    if (!block) return;
+    block.openPreview().catch(error => {
+      console.error('Failed to open preview:', error);
+    });
+  },
+} as const satisfies ToolbarAction;
+
+const openExternalAction = {
+  id: 'b.open-external',
+  tooltip: 'Open externally',
+  icon: OpenInNewIcon(),
+  run(ctx) {
+    const block = ctx.getCurrentBlockByType(AttachmentBlockComponent);
+    if (!block) return;
+    block.openExternal().catch(error => {
+      console.error('Failed to open externally:', error);
+    });
+
 const replaceAction = {
   id: 'c.replace',
   tooltip: 'Replace attachment',
@@ -236,6 +262,8 @@ const builtinToolbarConfig = {
         `;
       },
     },
+    openAction,
+    openExternalAction,
     attachmentViewDropdownMenu,
     replaceAction,
     downloadAction,
@@ -312,6 +340,8 @@ const builtinToolbarConfig = {
 const builtinSurfaceToolbarConfig = {
   actions: [
     attachmentViewDropdownMenu,
+    openAction,
+    openExternalAction,
     {
       id: 'c.style',
       actions: [
